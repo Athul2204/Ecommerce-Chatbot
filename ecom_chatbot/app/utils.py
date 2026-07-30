@@ -1,7 +1,8 @@
 import pickle
 import re
-import torch
-from sentence_transformers import SentenceTransformer, util
+import os
+import numpy as np
+from sentence_transformers import SentenceTransformer
 
 # ----------------------------------
 # LOAD DATA
@@ -10,19 +11,52 @@ with open("models/ecommerce_chatbot.pkl", "rb") as f:
     data = pickle.load(f)
 
 all_products = data["products"]
-product_embeddings = data["product_embeddings"]
-intent_embeddings = data["intent_embeddings"]
+product_embeddings = np.asarray(data["product_embeddings"], dtype=np.float32)
+intent_embeddings = np.asarray(data["intent_embeddings"], dtype=np.float32)
 intent_map = data["intent_map"]
 
-model = SentenceTransformer("all-MiniLM-L6-v2")
+# ----------------------------------
+# MODEL LOADING
+# ----------------------------------
+# If you've exported the model to ONNX (see export_to_onnx_in_colab.py) and
+# dropped the folder at models/onnx_minilm, this loads it via onnxruntime —
+# no torch import, no torch DLL, ever.
+_ONNX_MODEL_DIR = os.path.join("models", "onnx_minilm")
+
+if os.path.isdir(_ONNX_MODEL_DIR):
+    model = SentenceTransformer(
+        _ONNX_MODEL_DIR,
+        backend="onnx",
+        local_files_only=True,
+    )
+else:
+    # Falls back to the normal (torch-backed) loading path. This will hit
+    # the same blocked-DLL error until you either (a) get the Application
+    # Control policy to allow torch_python.dll, or (b) produce the ONNX
+    # export and place it at models/onnx_minilm.
+    model = SentenceTransformer("all-MiniLM-L6-v2")
+
+
+def _encode(text):
+    """Encode text and always return a 1D numpy float32 vector."""
+    emb = model.encode(text, convert_to_numpy=True)
+    return np.asarray(emb, dtype=np.float32)
+
+
+def _cos_sim(a, b):
+    """Cosine similarity between a single vector `a` (d,) and matrix `b` (n, d)."""
+    a_norm = a / (np.linalg.norm(a) + 1e-10)
+    b_norm = b / (np.linalg.norm(b, axis=1, keepdims=True) + 1e-10)
+    return b_norm @ a_norm
+
 
 # ----------------------------------
 # INTENT DETECTION
 # ----------------------------------
 def detect_intent(text):
-    emb = model.encode(text, convert_to_tensor=True)
-    scores = util.cos_sim(emb, intent_embeddings)[0]
-    idx = torch.argmax(scores).item()
+    emb = _encode(text)
+    scores = _cos_sim(emb, intent_embeddings)
+    idx = int(np.argmax(scores))
     return intent_map[idx]
 
 # ----------------------------------
@@ -125,11 +159,13 @@ def filter_products(category=None, brand=None, min_price=None, max_price=None):
 # CATEGORY-SAFE SEMANTIC SEARCH (LAST RESORT)
 # ----------------------------------
 def semantic_search(text, category=None, top_k=10):
-    emb = model.encode(text, convert_to_tensor=True)
-    scores = util.cos_sim(emb, product_embeddings)[0]
-    top = torch.topk(scores, k=top_k)
+    emb = _encode(text)
+    scores = _cos_sim(emb, product_embeddings)
+    top_k = min(top_k, len(scores))
+    top_idx = np.argpartition(-scores, top_k - 1)[:top_k]
+    top_idx = top_idx[np.argsort(-scores[top_idx])]
 
-    results = [all_products[i] for i in top.indices]
+    results = [all_products[i] for i in top_idx]
 
     if category:
         results = [p for p in results if p["category"] == category]
